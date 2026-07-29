@@ -114,6 +114,9 @@ class LifterTests(unittest.TestCase):
 
     def test_binary_safe_lua_literal(self) -> None:
         self.assertEqual(lua_literal("a\n\x00"), '"a\\n\\000"')
+        self.assertEqual(lua_literal(float("inf")), "(1/0)")
+        self.assertEqual(lua_literal(float("-inf")), "(-1/0)")
+        self.assertEqual(lua_literal(float("nan")), "(0/0)")
 
     def test_emits_two_component_getimport(self) -> None:
         normalized = {
@@ -164,5 +167,14 @@ MVCALL\tpath\t1
         )
 
 
+    def test_canonical_trace_ignores_temporary_source_locations(self) -> None:
+        first = "C:/Temp/original.luau:2: attempt to compare table < number"
+        second = "C:/Temp/recovered.luau:1556: attempt to compare table < number"
+        first_trace = f"MVTASKDONE\tfalse\t{first.encode().hex()}\n"
+        second_trace = f"MVTASKDONE\tfalse\t{second.encode().hex()}\n"
+        self.assertEqual(
+            canonical_external_trace(first_trace),
+            canonical_external_trace(second_trace),
+        )
 if __name__ == "__main__":
     unittest.main()

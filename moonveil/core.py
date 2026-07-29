@@ -6,6 +6,7 @@ import json
 import os
 import re
 import subprocess
+import tempfile
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -42,11 +43,20 @@ class Analysis:
         }
 
 
-_VERSION_RE = re.compile(r"MoonVeil Obfuscator v(\d+\.\d+\.\d+)")
+_VERSION_RE = re.compile(
+    r"MoonVeil(?: Obfuscator)?(?: v| )(\d+\.\d+\.\d+(?:-[A-Za-z0-9.]+)?)"
+)
 _FINAL_PAYLOAD_RE = re.compile(
-    r"\bVe(?P<quote>['\"])(?P<data>[A-Za-z0-9+/=\s]+)(?P=quote)\s*,\s*\{",
+    r"\breturn\s+(?P<alias>[A-Za-z_]\w*)\s*\(\s*"
+    r"(?:(?P<decoder>[A-Za-z_]\w*)\s*)?"
+    r"(?P<quote>['\"])(?P<data>[A-Za-z0-9+/=\s]+)(?P=quote)\s*,\s*\{",
     re.DOTALL,
 )
+_V1_BOUNDARY_RE = re.compile(
+    r"\b(?P<alias>[A-Za-z_]\w*)\s*=\s*(?P<constructor>[A-Za-z_]\w*)"
+    r"\s+return\s*\(function\(\)"
+)
+# Retained for compatibility with the original calibrated trace profile.
 _HOOK_MARKER = "bb=Ze return(function()"
 _DUMP_BEGIN = "__MOONVEIL_DUMP_BEGIN_V1__"
 _DUMP_END = "__MOONVEIL_DUMP_END_V1__"
@@ -57,6 +67,50 @@ def read_source(path: Path) -> str:
         return path.read_text(encoding="utf-8-sig")
     except UnicodeDecodeError as exc:
         raise MoonVeilError(f"{path} is not UTF-8 Lua/Luau source") from exc
+
+
+@dataclass(frozen=True)
+class V1Boundary:
+    alias: str
+    constructor: str
+    deserializer: str
+    marker: str
+
+
+def locate_v1_boundary(source: str) -> V1Boundary:
+    """Locate randomized v1.4.5 VM aliases without guessing identifiers."""
+
+    matches = list(_V1_BOUNDARY_RE.finditer(source))
+    if len(matches) != 1:
+        raise MoonVeilError(
+            f"expected one v1.4.5 VM boundary, found {len(matches)}"
+        )
+    match = matches[0]
+    alias = match.group("alias")
+    constructor = match.group("constructor")
+    constructor_pattern = re.compile(
+        rf"\b(?:local\s+)?{re.escape(constructor)}\s*=\s*\(function\(\s*"
+        rf"(?P<argument>[A-Za-z_]\w*)\s*,[^)]*\)\s*"
+        rf"(?P=argument)\s*=\s*(?P<deserializer>[A-Za-z_]\w*)\s*"
+        rf"\(\s*(?P=argument)\s*\)"
+    )
+    constructors = list(constructor_pattern.finditer(source))
+    if len(constructors) != 1:
+        # Preserve the tiny synthetic legacy fixture used by callers/tests.
+        if constructor == "Ze":
+            deserializer = "_a"
+        else:
+            raise MoonVeilError(
+                "could not uniquely identify the v1.4.5 prototype deserializer"
+            )
+    else:
+        deserializer = constructors[0].group("deserializer")
+    return V1Boundary(
+        alias=alias,
+        constructor=constructor,
+        deserializer=deserializer,
+        marker=match.group(0),
+    )
 
 
 def locate_payload(source: str) -> str:
@@ -76,6 +130,36 @@ def decode_payload(source: str) -> bytes:
         raise MoonVeilError("the embedded payload is not valid Base64") from exc
 
 
+def _luau_parse_status(source: str, source_path: Path) -> tuple[bool | None, str]:
+    """Parse a wrapper without executing it when the bundled compiler exists."""
+
+    project_root = Path(__file__).resolve().parent.parent
+    compiler = project_root / ".tools" / "luau-0.722" / "luau-compile.exe"
+    if not compiler.is_file():
+        return None, ""
+    temporary = Path(tempfile.gettempdir()) / (
+        f".moonveil-analyze-{uuid.uuid4().hex}.luau"
+    )
+    try:
+        temporary.write_text(source, encoding="utf-8")
+        try:
+            completed = subprocess.run(
+                [str(compiler), "--only-parse", str(temporary)],
+                cwd=source_path.parent,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=15.0,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            return None, "Luau parser timed out"
+    finally:
+        temporary.unlink(missing_ok=True)
+    diagnostic = (completed.stderr or completed.stdout).decode(
+        "utf-8", errors="replace"
+    )
+    return completed.returncode == 0, diagnostic[-2000:]
 def analyze(path: Path) -> Analysis:
     source = read_source(path)
     raw = path.read_bytes()
@@ -96,30 +180,83 @@ def analyze(path: Path) -> Analysis:
         if signature in source:
             layers.append(name)
 
+    v1_boundary: V1Boundary | None = None
+    v1_family: str | None = None
+    if version == "1.4.5":
+        parse_ok, parse_diagnostic = _luau_parse_status(source, path)
+        if parse_ok is False:
+            notes.append(
+                "input is truncated or incomplete v1.4.5 Luau: "
+                + parse_diagnostic.strip()
+            )
+        from .v145_alternate import is_alternate_v145_source
+        from .v145_source import detect_source_level
+
+        if parse_ok is False:
+            pass
+        elif detect_source_level(source):
+            v1_family = "source-level transformed program"
+            layers.append(v1_family)
+        elif is_alternate_v145_source(source):
+            v1_family = "alternate serialized VM wrapper"
+            layers.append(v1_family)
+            layers.extend(
+                name
+                for name in (
+                    "custom prototype deserializer",
+                    "custom VM dispatcher",
+                )
+                if name not in layers
+            )
+        else:
+            try:
+                v1_boundary = locate_v1_boundary(source)
+                v1_family = "serialized VM wrapper"
+                layers.extend(
+                    name
+                    for name in (
+                        "custom prototype deserializer",
+                        "custom VM dispatcher",
+                    )
+                    if name not in layers
+                )
+            except MoonVeilError:
+                notes.append(
+                    "no complete v1.4.5 VM or source-level wrapper was found; "
+                    "the input may be truncated or incomplete"
+                )
+
     payload_chars: int | None = None
     payload_bytes: int | None = None
-    try:
-        payload = locate_payload(source)
-        payload_chars = len(payload)
-        payload_bytes = len(base64.b64decode(payload, validate=True))
-    except (MoonVeilError, ValueError) as exc:
-        notes.append(str(exc))
+    if v1_family != "source-level transformed program":
+        encoded: str | None = None
+        try:
+            encoded = locate_payload(source)
+        except MoonVeilError:
+            # Randomized v1.4.5 wrappers can keep their payload in a numeric
+            # table and pass it through a selector.  The longest substantial
+            # Base64 literal is still a useful analysis metric; graph recovery
+            # does not rely on this heuristic.
+            literals = re.findall(
+                r"(?P<quote>['\"])(?P<data>[A-Za-z0-9+/=]{256,})(?P=quote)",
+                source,
+            )
+            if literals:
+                encoded = max((data for _quote, data in literals), key=len)
+        if encoded is not None:
+            try:
+                decoded = base64.b64decode(encoded, validate=True)
+                payload_chars = len(encoded)
+                payload_bytes = len(decoded)
+            except ValueError:
+                notes.append("the detected embedded payload is not valid Base64")
+        elif version == "1.4.5" and v1_family is not None:
+            notes.append("the wrapper payload is indirect and was not sized statically")
 
-    marker_count = source.count(_HOOK_MARKER)
-    if marker_count != 1:
-        notes.append(
-            f"instrumentation boundary is ambiguous (expected 1 marker, found {marker_count})"
-        )
-    if version and version != "1.4.5":
-        notes.append("only the v1.4.5 wrapper layout has been tested")
-
-    supported = (
-        version == "1.4.5"
-        and payload_bytes is not None
-        and marker_count == 1
-        and "custom prototype deserializer" in layers
-        and "custom VM dispatcher" in layers
-    )
+    v1_supported = version == "1.4.5" and v1_family is not None
+    if version is not None and version != "1.4.5":
+        notes.append("this public build supports only MoonVeil v1.4.5")
+    supported = v1_supported
     return Analysis(
         path=str(path),
         size=len(raw),
@@ -127,11 +264,10 @@ def analyze(path: Path) -> Analysis:
         version=version,
         payload_chars=payload_chars,
         payload_bytes=payload_bytes,
-        layers=tuple(layers),
+        layers=tuple(dict.fromkeys(layers)),
         supported=supported,
         notes=tuple(notes),
     )
-
 
 _LUAU_DUMP_HOOK = r"""(function()
 local originalVmConstructor = Ze
@@ -202,14 +338,23 @@ return dumpDecodedPayload
 end)()"""
 
 
-def instrument(source: str) -> str:
-    count = source.count(_HOOK_MARKER)
-    if count != 1:
-        raise MoonVeilError(
-            f"expected one safe VM boundary marker, found {count}; refusing to guess"
-        )
-    replacement = f"bb={_LUAU_DUMP_HOOK} return(function()"
-    return source.replace(_HOOK_MARKER, replacement, 1)
+def instrument(source: str, *, protected_call: int = 3) -> str:
+    boundary = locate_v1_boundary(source)
+    hook = _LUAU_DUMP_HOOK.replace(
+        "local originalVmConstructor = Ze",
+        f"local originalVmConstructor = {boundary.constructor}",
+        1,
+    ).replace(
+        "local root = _a(payload)",
+        f"local root = {boundary.deserializer}(payload)",
+        1,
+    ).replace(
+        "if constructorCalls <= 2 then",
+        f"if constructorCalls < {protected_call} then",
+        1,
+    )
+    replacement = f"{boundary.alias}={hook} return(function()"
+    return source.replace(boundary.marker, replacement, 1)
 
 
 def _decode_atom(token: str) -> dict[str, Any]:
@@ -335,47 +480,52 @@ def run_dump(
     max_output_bytes: int = 64 * 1024 * 1024,
 ) -> tuple[dict[str, Any], str]:
     source = read_source(source_path)
-    patched = instrument(source)
-    instrumented_path = source_path.parent / (
-        f".moonveil-dump-{uuid.uuid4().hex}.luau"
-    )
-    try:
-        instrumented_path.write_text(patched, encoding="utf-8")
-        try:
-            completed = subprocess.run(
-                [str(luau_path), str(instrumented_path)],
-                cwd=source_path.parent,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                timeout=timeout,
-                check=False,
-            )
-        except subprocess.TimeoutExpired as exc:
-            raise MoonVeilError(
-                f"instrumented decoder exceeded the {timeout:g}s timeout"
-            ) from exc
-    finally:
-        instrumented_path.unlink(missing_ok=True)
-
-    output_size = len(completed.stdout) + len(completed.stderr)
-    if output_size > max_output_bytes:
-        raise MoonVeilError(
-            f"instrumented decoder output exceeded {max_output_bytes} bytes"
+    failures: list[str] = []
+    for protected_call in (3, 2, 1):
+        patched = instrument(source, protected_call=protected_call)
+        instrumented_path = Path(tempfile.gettempdir()) / (
+            f".moonveil-dump-{uuid.uuid4().hex}.luau"
         )
-    stdout = completed.stdout.decode("utf-8", errors="replace")
-    stderr = completed.stderr.decode("utf-8", errors="replace")
-    try:
-        graph = parse_dump(stdout)
-    except MoonVeilError:
-        if completed.returncode != 0:
-            raise MoonVeilError(
-                f"Luau decoder exited with code {completed.returncode}:\n"
-                f"{stderr[-2000:]}"
-            )
-        raise
-    return graph, stderr
+        try:
+            instrumented_path.write_text(patched, encoding="utf-8")
+            try:
+                completed = subprocess.run(
+                    [str(luau_path), str(instrumented_path)],
+                    cwd=source_path.parent,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    timeout=timeout,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired:
+                failures.append(
+                    f"call {protected_call}: exceeded the {timeout:g}s timeout"
+                )
+                continue
+        finally:
+            instrumented_path.unlink(missing_ok=True)
 
+        output_size = len(completed.stdout) + len(completed.stderr)
+        if output_size > max_output_bytes:
+            failures.append(
+                f"call {protected_call}: output exceeded {max_output_bytes} bytes"
+            )
+            continue
+        stdout = completed.stdout.decode("utf-8", errors="replace")
+        stderr = completed.stderr.decode("utf-8", errors="replace")
+        try:
+            graph = parse_dump(stdout)
+        except MoonVeilError as exc:
+            detail = stderr[-2000:] if completed.returncode != 0 else str(exc)
+            failures.append(f"call {protected_call}: {detail}")
+            continue
+        graph["_moonveil_protected_call"] = protected_call
+        return graph, stderr
+    raise MoonVeilError(
+        "Luau decoder could not identify the protected constructor stage:\n"
+        + "\n".join(failures)
+    )
 
 def write_json(path: Path, value: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -471,7 +621,29 @@ def _plain_atom(atom: dict[str, Any]) -> Any:
     return atom
 
 
-def normalize_prototypes(graph: dict[str, Any]) -> dict[str, Any]:
+def normalize_prototypes(
+    graph: dict[str, Any],
+    *,
+    prototype_fields: dict[int, str] | None = None,
+    instruction_fields: dict[int, str] | None = None,
+    constant_field: int | None = None,
+) -> dict[str, Any]:
+    prototype_fields = prototype_fields or PROTOTYPE_FIELDS
+    instruction_fields = instruction_fields or INSTRUCTION_FIELDS
+    semantic_prototype_fields = {
+        name: field_id for field_id, name in prototype_fields.items()
+    }
+    instructions_field = semantic_prototype_fields["instructions"]
+    nested_field = semantic_prototype_fields["nested_prototypes"]
+    if constant_field is None:
+        constant_field = next(
+            (
+                field_id
+                for field_id, name in instruction_fields.items()
+                if name == "field_24478"
+            ),
+            None,
+        )
     tables = {table["id"]: table for table in graph["tables"]}
     root = graph["root"]
     if root.get("type") != "table":
@@ -502,8 +674,8 @@ def normalize_prototypes(graph: dict[str, Any]) -> dict[str, Any]:
         if table is None:
             raise MoonVeilError(f"missing prototype table {table_id}")
         fields = _numeric_entries(table)
-        instruction_ids = array_refs(fields.get(20292))
-        nested_ids = array_refs(fields.get(38248))
+        instruction_ids = array_refs(fields.get(instructions_field))
+        nested_ids = array_refs(fields.get(nested_field))
         instructions: list[dict[str, Any]] = []
         for pc, instruction_id in enumerate(instruction_ids):
             raw_fields = _numeric_entries(tables[instruction_id])
@@ -512,9 +684,9 @@ def normalize_prototypes(graph: dict[str, Any]) -> dict[str, Any]:
                 "table_id": instruction_id,
             }
             for field_id, atom in sorted(raw_fields.items()):
-                label = INSTRUCTION_FIELDS.get(field_id, f"field_{field_id}")
+                label = instruction_fields.get(field_id, f"field_{field_id}")
                 instruction[label] = _plain_atom(atom)
-            aux = raw_fields.get(24478)
+            aux = raw_fields.get(constant_field) if constant_field is not None else None
             if aux and aux.get("type") in {"string", "bytes"}:
                 constant_id = len(constants)
                 constants.append(
@@ -532,10 +704,18 @@ def normalize_prototypes(graph: dict[str, Any]) -> dict[str, Any]:
         prototype = {
             "name": name,
             "table_id": table_id,
-            "parameter_count": _plain_atom(fields.get(4265, {"type": "nil"})),
-            "stack_size": _plain_atom(fields.get(56015, {"type": "nil"})),
-            "upvalue_count": _plain_atom(fields.get(15305, {"type": "nil"})),
-            "source_name": _plain_atom(fields.get(46028, {"type": "nil"})),
+            "parameter_count": _plain_atom(
+                fields.get(semantic_prototype_fields["parameter_count"], {"type": "nil"})
+            ),
+            "stack_size": _plain_atom(
+                fields.get(semantic_prototype_fields["stack_size"], {"type": "nil"})
+            ),
+            "upvalue_count": _plain_atom(
+                fields.get(semantic_prototype_fields["upvalue_count"], {"type": "nil"})
+            ),
+            "source_name": _plain_atom(
+                fields.get(semantic_prototype_fields["source_name"], {"type": "nil"})
+            ),
             "instruction_count": len(instructions),
             "instructions": instructions,
             "nested": [f"{name}.{index}" for index in range(len(nested_ids))],

@@ -84,8 +84,12 @@ def lua_literal(value: Any) -> str:
     if isinstance(value, int):
         return str(value)
     if isinstance(value, float):
-        if not math.isfinite(value):
-            raise MoonVeilError("non-finite numeric constant cannot be emitted")
+        if math.isnan(value):
+            return "(0/0)"
+        if value == math.inf:
+            return "(1/0)"
+        if value == -math.inf:
+            return "(-1/0)"
         return repr(value)
     if isinstance(value, dict) and value.get("type") == "bytes":
         return _lua_string_bytes(bytes.fromhex(value.get("hex", "")))

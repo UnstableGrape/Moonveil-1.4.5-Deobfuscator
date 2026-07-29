@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import subprocess
+import tempfile
 import uuid
 from pathlib import Path
 
@@ -19,6 +20,9 @@ local function hex(value)
         return string.format("%02x", string.byte(ch))
     end))
 end
+local function __mv_event_print(value)
+    if __MV_TRACE_ACTIVE then print(value) end
+end
 local proxyCache = {}
 local traceCallArguments
 local function proxy(path)
@@ -28,15 +32,15 @@ local function proxy(path)
     setmetatable(object, {
         __index = function(_, key)
             local child = path .. "." .. tostring(key)
-            print("MVGET\t" .. hex(child))
+            __mv_event_print("MVGET\t" .. hex(child))
             if key == "Magnitude" then return 0 end
             return proxy(child)
         end,
         __newindex = function(_, key, value)
-            print("MVSET\t" .. hex(path .. "." .. tostring(key)) .. "\t" .. hex(type(value)))
+            __mv_event_print("MVSET\t" .. hex(path .. "." .. tostring(key)) .. "\t" .. hex(type(value)))
         end,
         __call = function(_, ...)
-            print("MVCALL\t" .. hex(path) .. "\t" .. tostring(select("#", ...)))
+            __mv_event_print("MVCALL\t" .. hex(path) .. "\t" .. tostring(select("#", ...)))
             if traceCallArguments then traceCallArguments(path, ...) end
             if string.find(path, ".GetChildren", 1, true) then
                 return {proxy(path .. "()[1]")}
@@ -65,23 +69,23 @@ traceCallArguments = function(path, ...)
         local argument = arguments[index]
         local argumentKind = type(argument)
         if argumentKind == "string" then
-            print("MVCALLARG\t" .. hex(path) .. "\t" .. tostring(index) .. "\tS\t" .. hex(argument))
+            __mv_event_print("MVCALLARG\t" .. hex(path) .. "\t" .. tostring(index) .. "\tS\t" .. hex(argument))
         elseif argumentKind == "number" or argumentKind == "boolean" then
-            print("MVCALLARG\t" .. hex(path) .. "\t" .. tostring(index) .. "\t" .. string.sub(argumentKind, 1, 1) .. "\t" .. tostring(argument))
+            __mv_event_print("MVCALLARG\t" .. hex(path) .. "\t" .. tostring(index) .. "\t" .. string.sub(argumentKind, 1, 1) .. "\t" .. tostring(argument))
         end
         if type(argument) == "table" and proxyCache[path] ~= argument then
             for key, value in pairs(argument) do
                 local kind = type(value)
                 if kind == "string" then
-                    print("MVARG\t" .. hex(path) .. "\t" .. hex(tostring(key)) .. "\tS\t" .. hex(value))
+                    __mv_event_print("MVARG\t" .. hex(path) .. "\t" .. hex(tostring(key)) .. "\tS\t" .. hex(value))
                 elseif kind == "number" or kind == "boolean" then
-                    print("MVARG\t" .. hex(path) .. "\t" .. hex(tostring(key)) .. "\t" .. string.sub(kind, 1, 1) .. "\t" .. tostring(value))
+                    __mv_event_print("MVARG\t" .. hex(path) .. "\t" .. hex(tostring(key)) .. "\t" .. string.sub(kind, 1, 1) .. "\t" .. tostring(value))
                 elseif kind == "function" then
-                    print("MVARG\t" .. hex(path) .. "\t" .. hex(tostring(key)) .. "\tF")
+                    __mv_event_print("MVARG\t" .. hex(path) .. "\t" .. hex(tostring(key)) .. "\tF")
                 elseif kind == "table" then
-                    print("MVARG\t" .. hex(path) .. "\t" .. hex(tostring(key)) .. "\tT\t" .. hex(tostring(value)))
+                    __mv_event_print("MVARG\t" .. hex(path) .. "\t" .. hex(tostring(key)) .. "\tT\t" .. hex(tostring(value)))
                     for nestedKey, nestedValue in pairs(value) do
-                        print("MVNESTED\t" .. hex(path) .. "\t" .. hex(tostring(key)) .. "\t" .. hex(tostring(nestedKey)) .. "\t" .. hex(type(nestedValue)) .. "\t" .. hex(tostring(nestedValue)))
+                        __mv_event_print("MVNESTED\t" .. hex(path) .. "\t" .. hex(tostring(key)) .. "\t" .. hex(tostring(nestedKey)) .. "\t" .. hex(type(nestedValue)) .. "\t" .. hex(tostring(nestedValue)))
                     end
                 end
             end
@@ -89,7 +93,7 @@ traceCallArguments = function(path, ...)
             if type(callback) == "function" then
                 local callbackValue = string.find(path, "CreateSlider", 1, true) and 5 or true
                 local ok, failure = pcall(callback, callbackValue)
-                print("MVCALLBACK\t" .. hex(path) .. "\t" .. tostring(ok) .. "\t" .. hex(tostring(failure or "")))
+                __mv_event_print("MVCALLBACK\t" .. hex(path) .. "\t" .. tostring(ok) .. "\t" .. hex(tostring(failure or "")))
             end
         end
     end
@@ -103,9 +107,9 @@ function traceTask.wait()
 end
 function traceTask.spawn(callback, ...)
     waitBudget = 0
-    print("MVTASK\tspawn")
+    __mv_event_print("MVTASK\tspawn")
     local ok, failure = pcall(callback, ...)
-    print("MVTASKDONE\t" .. tostring(ok) .. "\t" .. hex(tostring(failure or "")))
+    __mv_event_print("MVTASKDONE\t" .. tostring(ok) .. "\t" .. hex(tostring(failure or "")))
     return proxy("task.spawn.thread")
 end
 traceTask.defer = traceTask.spawn
@@ -122,23 +126,23 @@ local safeGlobals = {
 }
 traceEnvironment = setmetatable({}, {
     __index = function(_, key)
-        print("MVGLOBAL\t" .. hex(tostring(key)))
+        __mv_event_print("MVGLOBAL\t" .. hex(tostring(key)))
         if safeGlobals[key] ~= nil then return safeGlobals[key]
         elseif key == "getgenv" or key == "getfenv" then
             return function() return traceEnvironment end
         elseif key == "loadstring" then
             return function(source)
                 local size = type(source) == "string" and #source or -1
-                print("MVBLOCKED_LOADSTRING\t" .. tostring(size))
+                __mv_event_print("MVBLOCKED_LOADSTRING\t" .. tostring(size))
                 return function() return proxy("loadstring-result") end
             end
         elseif key == "print" or key == "warn" then
-            return function(...) print("MVSCRIPTLOG\t" .. tostring(select("#", ...))) end
+            return function(...) __mv_event_print("MVSCRIPTLOG\t" .. tostring(select("#", ...))) end
         end
         return proxy(tostring(key))
     end,
     __newindex = function(_, key, value)
-        print("MVGLOBALSET\t" .. hex(tostring(key)) .. "\t" .. hex(type(value)))
+        __mv_event_print("MVGLOBALSET\t" .. hex(tostring(key)) .. "\t" .. hex(type(value)))
     end,
 })
 return function(payload, environment)
@@ -300,8 +304,15 @@ _DECODE_CALL3 = r'''    __MV_TRACE_ACTIVE = false
     __MV_TRACE_PROXY_FACTORY = proxy
     local probeUpvalues = setmetatable({}, {
         __index = function(upvalues, key)
-            local storage = setmetatable({}, {
-                __index = function() return proxy("forced.U" .. tostring(key - 1)) end,
+            local storage = setmetatable({
+                [2] = proxy("forced.U" .. tostring(key - 1)),
+            }, {
+                __index = function()
+                    if __MV_TRACE_ACTIVE then
+                        print("MVUPREAD\t" .. tostring(key - 1))
+                    end
+                    return proxy("forced.U" .. tostring(key - 1))
+                end,
                 __newindex = function(_, _, value)
                     print("MVUPSET\t" .. tostring(key - 1) .. "\t" .. type(value))
                 end,
@@ -324,12 +335,18 @@ _DECODE_CALL3 = r'''    __MV_TRACE_ACTIVE = false
             for pc = 1, #entry.instructions do
                 -- MoonVeil can wrap an instruction in several lazy decoder
                 -- opcodes. Re-entering reaches the next layer until stable.
+                local previousOpcode = nil
                 for _ = 1, 5 do
+                    __MV_LAST_OPCODE = nil
                     __MV_FORCE_PC = pc
                     __MV_FORCE_PROTO_ID = entry.id
                     pcall(entry.runner)
                     __MV_FORCE_PC = nil
                     __MV_FORCE_PROTO_ID = nil
+                    if __MV_LAST_OPCODE ~= nil and __MV_LAST_OPCODE == previousOpcode then
+                        break
+                    end
+                    previousOpcode = __MV_LAST_OPCODE
                 end
                 -- Probe the now-stable semantic instruction with proxy values.
                 __MV_TRACE_ACTIVE = true
@@ -369,7 +386,7 @@ def run_decode_all(
 
     source = source_path.read_text(encoding="utf-8-sig")
     patched = instrument_decode_all(source)
-    instrumented_path = source_path.parent / (
+    instrumented_path = Path(tempfile.gettempdir()) / (
         f".moonveil-decode-{uuid.uuid4().hex}.luau"
     )
     try:
@@ -437,6 +454,7 @@ def build_emitted_trace_harness(recovered_source: str) -> str:
     body = recovered_source.replace("local ENV = getfenv()", replacement, 1)
     return (
         prefix
+        + "__MV_TRACE_ACTIVE = true\n"
         + 'print("__MOONVEIL_TRACE_BEGIN_V1__")\n'
         + body
         + "\nend)()\n"
@@ -451,7 +469,7 @@ def _run_instrumented_text(
     prefix: str,
     timeout: float,
 ) -> tuple[str, str]:
-    instrumented_path = source_path.parent / (
+    instrumented_path = Path(tempfile.gettempdir()) / (
         f".{prefix}-{uuid.uuid4().hex}.luau"
     )
     try:
@@ -488,6 +506,22 @@ def canonical_external_trace(output: str) -> list[str]:
         # Addresses are allocation identities, not program behavior.
         line = re.sub(r"7461626c653a203078[0-9a-f]+", "<table>", line)
         line = re.sub(r"66756e6374696f6e3a203078[0-9a-f]+", "<function>", line)
+        fields = line.split("\t")
+        if fields[0] in {"MVTASKDONE", "MVCALLBACK"} and fields:
+            try:
+                failure = bytes.fromhex(fields[-1]).decode(
+                    "utf-8", errors="replace"
+                )
+            except ValueError:
+                failure = ""
+            normalized = re.sub(
+                r"^[A-Za-z]:[/\\].*?\.luau:\d+:\s*",
+                "<source>: ",
+                failure,
+            )
+            if normalized != failure:
+                fields[-1] = normalized.encode("utf-8").hex()
+                line = "\t".join(fields)
         result.append(line)
     return result
 

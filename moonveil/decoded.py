@@ -103,12 +103,29 @@ def parse_decode_protocol(
                 current["fields"][str(int(columns[3]))] = decode_token(columns[4])
             elif tag in {
                 "MVREG",
+                "MVTABLE",
+                "MVWRITE",
+                "MVREAD",
                 "MVEDGE",
                 "MVSTEP",
                 "MVGET",
                 "MVSET",
                 "MVCALL",
                 "MVCALLARG",
+                "MVSYMGET",
+                "MVSYMSET",
+                "MVSYMCALL",
+                "MVSYMLEN",
+                "MVSYMEQ",
+                "MVSYMLT",
+                "MVSYMLE",
+                "MVSYMITER",
+                "MVUPREAD",
+                "MVUPSET",
+                "MVEXECRETURN",
+                "MVRETURN",
+                "MVGLOBAL",
+                "MVGLOBALSET",
             }:
                 if current is not None:
                     current["effects"].append(columns)

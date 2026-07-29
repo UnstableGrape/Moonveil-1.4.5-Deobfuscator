@@ -1,4 +1,4 @@
-"""Small Tkinter front end for the MoonVeil decompiler CLI."""
+"""Tkinter front end for the MoonVeil v1.4.5 decompiler."""
 
 from __future__ import annotations
 
@@ -6,6 +6,8 @@ import subprocess
 import sys
 import threading
 from pathlib import Path
+
+from . import __version__
 
 
 def main() -> int:
@@ -17,15 +19,15 @@ def main() -> int:
         return 2
 
     root = tk.Tk()
-    root.title("MoonVeil v1.4.5 Deobfuscator")
-    root.geometry("760x470")
+    root.title(f"MoonVeil v1.4.5 Deobfuscator {__version__}")
+    root.geometry("740x450")
     root.minsize(640, 400)
 
     input_value = tk.StringVar()
     output_value = tk.StringVar()
     artifacts_value = tk.StringVar()
     verify_value = tk.BooleanVar(value=True)
-    status_value = tk.StringVar(value="Choose a MoonVeil-obfuscated .lua file.")
+    status_value = tk.StringVar(value="Choose a complete MoonVeil v1.4.5 .lua file.")
 
     frame = ttk.Frame(root, padding=14)
     frame.pack(fill="both", expand=True)
@@ -63,7 +65,7 @@ def main() -> int:
 
     ttk.Label(frame, text="Artifacts folder").grid(row=2, column=0, sticky="w", padx=(0, 10), pady=5)
     ttk.Entry(frame, textvariable=artifacts_value).grid(row=2, column=1, sticky="ew", pady=5)
-    ttk.Checkbutton(frame, text="Verify behavior in sandbox", variable=verify_value).grid(row=3, column=1, sticky="w", pady=(5, 9))
+    ttk.Checkbutton(frame, text="Verify behavior when supported", variable=verify_value).grid(row=3, column=1, sticky="w", pady=(5, 9))
 
     controls = ttk.Frame(frame)
     controls.grid(row=4, column=0, columnspan=3, sticky="ew", pady=(0, 8))
@@ -110,7 +112,7 @@ def main() -> int:
         if not verify_value.get():
             command.append("--no-verify")
         run_button.configure(state="disabled")
-        status_value.set("Decoding, lifting, compiling, and verifying…")
+        status_value.set("Recovering and reconstructing v1.4.5 (verification is capped at 10s)…")
         set_log("Running:\n" + subprocess.list2cmdline(command) + "\n\n")
 
         def worker() -> None:
